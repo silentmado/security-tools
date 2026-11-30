@@ -38,6 +38,7 @@ LOG_FILE=""
 # The CIS 6.2.2 (journald) and 6.2.3 (rsyslog) subsections are mutually
 # exclusive, so checks for the unused one are reported as N/A.
 LOG_SYSTEM=""
+LOG_SELECTION=""
 
 CNT_TOTAL=0
 CNT_PASS=0
@@ -417,11 +418,11 @@ fix_kmod() {
 }
 
 # --- 1.1.1.11 — Discover unused filesystem kernel modules ----------------------
-audit_1_1_1_11() {
+filesystem_module_inventory() {
     require_cmd findmnt lsmod modprobe || return $?
     local mounted loaded config modules_root module file
 
-    if ! mounted="$(findmnt -Dkerno fstype)" || ! loaded="$(lsmod)" ||
+    if ! mounted="$(findmnt -knro fstype)" || ! loaded="$(lsmod)" ||
        ! config="$(modprobe --showconfig)"; then
         CHECK_DETAIL="Unable to inventory filesystem modules or the effective modprobe configuration."
         return 1
@@ -441,7 +442,7 @@ audit_1_1_1_11() {
         installed+=("${module//-/_}")
     done
 
-    CHECK_DETAIL="$(awk '
+    awk '
         { gsub(/-/, "_", $2) }
         source == "mounted" { mounted[$1] = 1 }
         source == "loaded" { loaded[$1] = 1 }
@@ -451,16 +452,47 @@ audit_1_1_1_11() {
         }
         source == "installed" && NF {
             if (mounted[$1] || loaded[$1])
-                print $1 ": mounted or loaded"
+                print "active", $1
             else if (!deny[$1] || !blocked[$1])
-                print $1 ": review whether it is needed and should stay available"
+                print "candidate", $1
         }
     ' source=mounted <(printf '%s\n' "$mounted") \
       source=loaded <(printf '%s\n' "$loaded") \
       source=config <(printf '%s\n' "$config") \
-      source=installed <(printf '%s\n' "${installed[@]}" | LC_ALL=C sort -u))"
-    CHECK_DETAIL="${CHECK_DETAIL:-No installed filesystem modules flagged for review.}"
-    return 1
+      source=installed <(printf '%s\n' "${installed[@]}" | LC_ALL=C sort -u)
+}
+
+audit_1_1_1_11() {
+    local inventory
+    if ! inventory="$(filesystem_module_inventory)"; then
+        CHECK_DETAIL="Unable to inventory filesystem modules on this host."
+        return 2
+    fi
+    CHECK_DETAIL="$(awk '
+        $1 == "active" { print $2 ": mounted or loaded; verify it is needed" }
+        $1 == "candidate" { print $2 ": available; review dependencies before disabling" }
+    ' <<< "$inventory")"
+    ! grep -q '^candidate ' <<< "$inventory"
+}
+
+fix_1_1_1_11() {
+    local inventory status module answer loaded mounted rc=0
+    inventory="$(filesystem_module_inventory)" || return 1
+    while read -r status module <&3; do
+        [[ "$status" == candidate && "$module" =~ ^[a-zA-Z0-9_]+$ ]] || continue
+        printf 'Disable unused filesystem module %s? Confirm its dependencies are unused. [y/N] ' "$module" >&2
+        read -r answer || break
+        [[ "${answer,,}" == y || "${answer,,}" == yes ]] || continue
+        loaded="$(lsmod)" || return 1
+        mounted="$(findmnt -knro fstype)" || return 1
+        if awk -v module="$module" '$1 == module { found=1 } END { exit !found }' <<< "$loaded"$'\n'"$mounted"; then
+            printf 'Skipping %s because it is now mounted or loaded.\n' "$module"
+            continue
+        fi
+        printf 'install %s /bin/false\nblacklist %s\n' "$module" "$module" \
+            > "/etc/modprobe.d/61-cis-unused-$module.conf" || rc=1
+    done 3<<< "$inventory"
+    return "$rc"
 }
 
 # --- Mount Points & Options (1.1.2.*) -----------------------------------------
@@ -969,7 +1001,7 @@ run_section_1() {
     run_check "1.1.1.8"  "L2S,L2W" "AUTO" "Ensure udf kernel module is not available"           "audit_kmod udf fs"           "fix_kmod udf"           "blacklisting and disabling udf module"
     run_check "1.1.1.9"  "L1S,L2W" "AUTO" "Ensure firewire-core kernel module is not available" "audit_kmod firewire-core drivers/firewire" "fix_kmod firewire-core" "blacklisting and disabling firewire-core module"
     run_check "1.1.1.10" "L1S,L2W" "AUTO" "Ensure usb-storage kernel module is not available"   "audit_kmod usb-storage drivers/usb/storage" "fix_kmod usb-storage" "blacklisting and disabling usb-storage module"
-    run_check "1.1.1.11" "L1S,L1W" "MANUAL" "Ensure unused filesystems kernel modules are not available" "audit_1_1_1_11" "manual_only" "Review module dependencies and disable unused filesystem modules in /etc/modprobe.d/"
+    run_check "1.1.1.11" "L1S,L1W" "MANUAL" "Ensure unused filesystems kernel modules are not available" "audit_1_1_1_11" "fix_1_1_1_11" "reviewing and individually disabling unused filesystem modules" 1
 
     # 1.1.2 Filesystem Partitions
     run_check "1.1.2.1.1" "L1S,L1W" "AUTO" "Ensure /tmp is tmpfs or a separate partition" "audit_mount_exists /tmp" "fix_1_1_2_1_1" "enabling systemd tmp.mount for /tmp"
@@ -1008,7 +1040,7 @@ run_section_1() {
     # 1.2 Package Management
     run_check "1.2.1.1" "L1S,L1W" "MANUAL" "Ensure GPG keys are configured" "audit_1_2_1_1" "manual_only" "Compare installed RPM keys and repository gpgkey URLs with the signing keys published by each repository vendor"
     run_check "1.2.1.2" "L1S,L1W" "AUTO"   "Ensure gpgcheck is configured" "audit_1_2_1_2" "fix_1_2_1_2" "setting gpgcheck=1 in /etc/dnf/dnf.conf and /etc/yum.repos.d/*.repo"
-    run_check "1.2.1.3" "L2S,L2W" "MANUAL" "Ensure repo_gpgcheck is globally activated" "audit_1_2_1_3" "manual_only" "Enable repo_gpgcheck in [main] and keep explicit exceptions for repositories without signed metadata"
+    run_check "1.2.1.3" "L2S,L2W" "MANUAL" "Ensure repo_gpgcheck is globally activated" "audit_1_2_1_3" "fix_1_2_1_3" "enabling repository metadata signature checks with Red Hat repository exceptions"
     run_check "1.2.1.4" "L1S,L1W" "MANUAL" "Ensure package manager repositories are configured" "audit_1_2_1_4" "manual_only" "Verify the enabled repositories and their configuration match site policy"
     run_check "1.2.1.5" "L2S,L2W" "AUTO"   "Ensure weak dependencies are configured" "audit_1_2_1_5" "fix_1_2_1_5" "setting install_weak_deps=0 in /etc/dnf/dnf.conf"
     run_check "1.2.2.1" "L1S,L1W" "MANUAL" "Ensure updates, patches, and additional security software are installed" "audit_1_2_2_1" "fix_1_2_2_1" "running dnf update"
@@ -1095,19 +1127,98 @@ fix_1_2_1_2() {
     fi
     find /etc/yum.repos.d/ -name '*.repo' -exec sed -ri 's/^\s*gpgcheck\s*=.*/gpgcheck=1/I' {} +
 }
-audit_1_2_1_3() {
-    local setting overrides
-    setting="$(awk '
-        /^[[:space:]]*\[/ { main = ($0 ~ /^[[:space:]]*\[main\][[:space:]]*$/) }
-        main && /^[[:space:]]*repo_gpgcheck[[:space:]]*=/ { value = $0 }
-        END { if (value != "") print value }
-    ' /etc/dnf/dnf.conf 2>/dev/null)"
-    overrides="$(grep -ilE '^[[:space:]]*repo_gpgcheck[[:space:]]*=[[:space:]]*(0|false|no)([[:space:]]|$)' /etc/yum.repos.d/*.repo /dev/null 2>/dev/null)"
-    CHECK_DETAIL="/etc/dnf/dnf.conf [main]: ${setting:-repo_gpgcheck is unset}"
-    if [[ -n "$overrides" ]]; then
-        CHECK_DETAIL+=$'\n'"Repository files with signature-check exceptions:"$'\n'"$overrides"
+# Rewrite a config atomically while preserving the original's ownership,
+# mode, and SELinux context. Keep the source file for unchanged content.
+rewrite_config() (
+    local source="$1" target="$2" tmp
+    shift 2
+    if [[ -L "$target" ]]; then
+        target="$(realpath -e -- "$target")" || return 1
     fi
-    return 1
+    tmp="$(mktemp -- "${target}.XXXXXX")" || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    "$@" "$source" > "$tmp" || return 1
+    if [[ "$source" == "$target" ]] && cmp -s -- "$source" "$tmp"; then
+        return 0
+    fi
+    if [[ -f "$target" ]]; then
+        cp --attributes-only --preserve=all -- "$target" "$tmp" || return 1
+    elif [[ -f "$source" ]]; then
+        chmod --reference="$source" "$tmp" || return 1
+    fi
+    mv -fT -- "$tmp" "$target" || return 1
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon "$target" || return 1
+    fi
+)
+
+# Red Hat's subscription-managed repositories can lack signed metadata.
+# Check for an explicit repo-specific decision before enabling the global default.
+redhat_repos_inheriting_gpgcheck() {
+    local repo_file="$1"
+    [[ -f "$repo_file" ]] || return 0
+    awk '
+        function report() { if (repo != "" && !configured) print repo }
+        /^[[:space:]]*\[[^]]+\]/ {
+            report()
+            repo = $0
+            sub(/^[[:space:]]*\[/, "", repo)
+            sub(/\].*$/, "", repo)
+            configured = 0
+        }
+        /^[[:space:]]*repo_gpgcheck[[:space:]]*=/ { configured = 1 }
+        END { report() }
+    ' "$repo_file"
+}
+
+audit_1_2_1_3() {
+    local setting inherited
+    setting="$(awk -F= '
+        /^[[:space:]]*\[/ { main = ($0 ~ /^[[:space:]]*\[main\][[:space:]]*$/) }
+        main && $1 ~ /^[[:space:]]*repo_gpgcheck[[:space:]]*$/ {
+            value = $2
+            gsub(/^[[:space:]]+|[[:space:]]+$/, "", value)
+        }
+        END { print tolower(value) }
+    ' /etc/dnf/dnf.conf 2>/dev/null)"
+    inherited="$(redhat_repos_inheriting_gpgcheck /etc/yum.repos.d/redhat.repo)" || return 2
+    if [[ ! "$setting" =~ ^(1|true|yes)$ || -n "$inherited" ]]; then
+        CHECK_DETAIL="Global repo_gpgcheck is '${setting:-unset}' (expected 1)."
+        if [[ -n "$inherited" ]]; then
+            CHECK_DETAIL+=$'\n'"Subscription-managed repositories without an explicit metadata signature setting:"$'\n'"$inherited"
+        fi
+        return 1
+    fi
+}
+
+fix_1_2_1_3() {
+    local inherited repo config=/etc/dnf/dnf.conf
+    inherited="$(redhat_repos_inheriting_gpgcheck /etc/yum.repos.d/redhat.repo)" || return 1
+    if [[ -n "$inherited" ]]; then
+        command -v subscription-manager >/dev/null || return 1
+        while IFS= read -r repo; do
+            subscription-manager repo-override --repo="$repo" --add=repo_gpgcheck:0 || return 1
+        done <<< "$inherited"
+        inherited="$(redhat_repos_inheriting_gpgcheck /etc/yum.repos.d/redhat.repo)" || return 1
+        if [[ -n "$inherited" ]]; then
+            printf 'Red Hat metadata exceptions are not yet present in redhat.repo.\n' >&2
+            return 1
+        fi
+    fi
+    rewrite_config "$config" "$config" awk '
+        /^[[:space:]]*\[/ {
+            main = ($0 ~ /^[[:space:]]*\[main\][[:space:]]*$/)
+            if (main) {
+                print
+                print "repo_gpgcheck=1"
+                found = 1
+                next
+            }
+        }
+        main && /^[[:space:]]*repo_gpgcheck[[:space:]]*=/ { next }
+        { print }
+        END { if (!found) print "\n[main]\nrepo_gpgcheck=1" }
+    '
 }
 audit_1_2_1_4() {
     require_cmd dnf || return $?
@@ -2526,7 +2637,10 @@ run_section_6() {
     run_check "6.2.1.1"   "L1S,L1W" "AUTO"   "Ensure journald service is active" "audit_svc_active systemd-journald.service" "fix_svc_enable systemd-journald.service" "enabling and starting systemd-journald.service"
     run_check "6.2.1.2"   "L1S,L1W" "MANUAL" "Ensure journald log file access is configured" "manual_only" "manual_only" "Review journald tmpfiles.d permissions (/usr/lib/tmpfiles.d/systemd.conf)"
     run_check "6.2.1.3"   "L1S,L1W" "MANUAL" "Ensure journald log file rotation is configured" "audit_6_2_1_3" "fix_6_2_1_3" "setting journald rotation limits in journald.conf.d" 1
-    run_check "6.2.1.4"   "L1S,L1W" "AUTO" "Ensure only one logging system is in use" "audit_6_2_1_4" "fix_6_2_1_4" "selecting the primary logging service" 1
+    if should_run "6.2.1.4" "L1S,L1W"; then
+        select_logging_system
+    fi
+    run_check "6.2.1.4"   "L1S,L1W" "AUTO" "Ensure only one logging system is in use" "audit_6_2_1_4" "manual_only" "selecting the primary logging service"
     run_check "6.2.2.1.1" "L1S,L1W" "AUTO"   "Ensure systemd-journal-remote is installed" "audit_pkg_installed systemd-journal-remote" "fix_pkg_installed systemd-journal-remote" "installing systemd-journal-remote"
     run_check "6.2.2.1.2" "L1S,L1W" "MANUAL" "Ensure systemd-journal-upload authentication is configured" "audit_6_2_2_1_2" "fix_6_2_2_1_2" "setting the journal upload URL and TLS certificate paths in journal-upload.conf.d" 1
     run_check "6.2.2.1.3" "L1S,L1W" "AUTO"   "Ensure systemd-journal-upload is enabled and active" "audit_svc_enabled_active systemd-journal-upload.service" "fix_svc_enable systemd-journal-upload.service" "enabling systemd-journal-upload.service"
@@ -2542,7 +2656,7 @@ run_section_6() {
     run_check "6.2.3.6"   "L1S,L1W" "MANUAL" "Ensure rsyslog is configured to send logs to a remote log host" "audit_6_2_3_6" "fix_6_2_3_6" "configuring remote rsyslog forwarding target" 1
     run_check "6.2.3.7"   "L1S,L1W" "AUTO"   "Ensure rsyslog is not configured to receive logs from a remote client" "audit_6_2_3_7" "fix_6_2_3_7" "disabling imtcp remote log reception in rsyslog"
     run_check "6.2.3.8"   "L1S,L1W" "MANUAL" "Ensure rsyslog logrotate is configured" "manual_only" "manual_only" "Review /etc/logrotate.d/rsyslog against site retention policy"
-    run_check "6.2.4.1"   "L1S,L1W" "AUTO"   "Ensure access to all logfiles has been configured" "audit_6_2_4_1" "fix_6_2_4_1" "removing other/group-write permissions on /var/log files"
+    run_check "6.2.4.1"   "L1S,L1W" "AUTO"   "Ensure access to all logfiles has been configured" "audit_6_2_4_1" "fix_6_2_4_1" "correcting log modes and their creation settings in tmpfiles, logrotate, and rsyslog"
 
     # 6.3 System Auditing (auditd)
     run_check "6.3.1.1" "L2S,L2W" "AUTO" "Ensure auditd packages are installed" "audit_6_3_1_1" "fix_6_3_1_1" "installing audit and audit-libs"
@@ -2714,21 +2828,53 @@ record_active_logging_system() {
 }
 audit_6_2_1_4() {
     record_active_logging_system
-    [[ -n "$LOG_SYSTEM" ]] || {
-        CHECK_DETAIL="Unable to determine the primary logging system. Neither rsyslog nor journald is active."
+    local active="$LOG_SYSTEM"
+    LOG_SYSTEM="${LOG_SELECTION:-$active}"
+    if [[ -z "$active" ]]; then
+        CHECK_DETAIL="Neither rsyslog nor journald is active."
         return 1
-    }
+    fi
+    if [[ -n "$LOG_SELECTION" && "$active" != "$LOG_SELECTION" ]]; then
+        CHECK_DETAIL="Selected $LOG_SELECTION; the active primary logging service is $active."
+        return 1
+    fi
 }
-fix_6_2_1_4() {
+select_logging_system() {
     local choice=""
-    printf '\n  Select the primary logging service.\n    1) journald\n    2) rsyslog\n'
-    ask_input "Enter choice" "" choice
+    record_active_logging_system
+    printf '\n  Primary logging (detected: %s)\n    1) journald\n    2) rsyslog\n    3) Skip and use detection\n  Choice [3]: ' "${LOG_SYSTEM:-none}" >&2
+    read -r choice || choice=3
     case "$choice" in
-        1) fix_svc_enable systemd-journald.service ;;
-        2) fix_pkg_installed rsyslog && fix_svc_enable rsyslog.service ;;
-        *) return 1 ;;
+        1|journald) LOG_SELECTION=journald ;;
+        2|rsyslog) LOG_SELECTION=rsyslog ;;
+        3|skip|"") LOG_SELECTION=""; return 0 ;;
+        *) printf 'Invalid choice. Using automatic detection.\n' >&2; LOG_SELECTION=""; return 0 ;;
     esac
+    LOG_SYSTEM="$LOG_SELECTION"
+    log_msg "[CHOICE] 6.2.1.4 - selected $LOG_SELECTION"
+    if [[ "$AUDIT_ONLY" -eq 1 || "$SKIP_ALL" -eq 1 ]]; then
+        return 0
+    fi
+    case "$LOG_SELECTION" in
+        journald)
+            if systemctl start systemd-journald.service &&
+               { ! rpm -q rsyslog >/dev/null 2>&1 || systemctl disable --now rsyslog.service; }; then
+                return 0
+            fi
+            ;;
+        rsyslog)
+            if { rpm -q rsyslog >/dev/null 2>&1 || fix_pkg_installed rsyslog; } &&
+               fix_svc_enable rsyslog.service; then
+                return 0
+            fi
+            ;;
+    esac
+    printf 'Unable to switch to %s. Using automatic detection.\n' "$LOG_SELECTION" >&2
+    log_msg "[FIX_ERROR] 6.2.1.4 - unable to switch to $LOG_SELECTION"
+    LOG_SELECTION=""
+    record_active_logging_system
 }
+
 audit_6_2_2_1_2() {
     require_cmd systemd-analyze || return $?
     local values key value issues=""
@@ -2813,16 +2959,201 @@ fix_6_2_3_7() {
     grep -rl 'imtcp' /etc/rsyslog.conf /etc/rsyslog.d/*.conf 2>/dev/null | xargs -r sed -ri '/imtcp/s/^/# /'
     systemctl restart rsyslog 2>/dev/null || true
 }
-audit_6_2_4_1() {
-    local bad
-    bad="$(find /var/log -type f -perm /0137 2>/dev/null)"
-    if [[ -n "$bad" ]]; then
-        CHECK_DETAIL="Log files with overly permissive mode under /var/log:"$'\n'"$bad"
-        return 1
+# Apply the CIS masks to numeric modes while retaining any stricter bits.
+log_creation_config() {
+    local kind="$1" file="$2"
+    awk -v kind="$kind" '
+        function mask(path, base) {
+            base = path
+            sub(/^.*\//, "", base)
+            if (base ~ /^(lastlog|[bw]tmp)([.*-].*)?$/ || base == "README") return "0113"
+            if (base ~ /^(cloud-init\.log|localmessages|waagent\.log)/ || path ~ /^\/var\/log\/apt\//) return "0133"
+            if (base ~ /^(sssd|SSSD|gdm|gdm3)$/) return "0117"
+            return "0137"
+        }
+        function restrict(mode, deny, result, i, value, bit, blocked) {
+            while (length(mode) < 4) mode = "0" mode
+            result = ""
+            for (i = 1; i <= 4; i++) {
+                value = substr(mode, i, 1) + 0
+                blocked = substr(deny, i, 1) + 0
+                for (bit = 1; bit <= 4; bit *= 2)
+                    if (int(value / bit) % 2 && int(blocked / bit) % 2) value -= bit
+                result = result value
+            }
+            return result
+        }
+        function replace_mode(index_in_line, old_mode, deny, new_mode) {
+            new_mode = restrict(old_mode, deny)
+            if (old_mode + 0 != new_mode + 0)
+                $0 = substr($0, 1, index_in_line - 1) new_mode substr($0, index_in_line + length(old_mode))
+        }
+        /^[[:space:]]*(#|$)/ { print; next }
+        kind == "tmpfiles" {
+            path = $2
+            if (path ~ /^\/var\/log\// && $1 ~ /^[fF][!+~^=:-]*$/ && ($3 == "-" || NF == 2)) {
+                if (restrict("0644", mask(path)) != "0644") {
+                    if (NF == 2) $0 = $0 " 0640"
+                    else sub(/[[:space:]]+-([[:space:]]|$)/, " 0640 ", $0)
+                }
+            }
+            if (path ~ /^\/var\/log\// && $3 ~ /^~?[0-7][0-7][0-7][0-7]?$/ &&
+                ($1 ~ /^[fFw][!+~^=:-]*$/ ||
+                 ($1 ~ /^z[!+~^=:-]*$/ && path ~ /(\.log([.*~-].*)?|\.(journal|journal~)|\/([bw]tmp|lastlog|secure|messages|maillog|cron|spooler|boot|syslog))$/))) {
+                match($0, /^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+~?/)
+                mode = $3
+                sub(/^~/, "", mode)
+                replace_mode(RLENGTH + 1, mode, mask(path))
+            }
+        }
+        kind == "logrotate" {
+            if (!script && !block && $1 ~ /^"?\/var\/log\//) {
+                header = 1
+                deny = mask($1)
+                for (i = 2; i <= NF && $i != "{" && $i !~ /^#/; i++) {
+                    if ($i !~ /^"?\/var\/log\//) header = 0
+                    if (mask($i) != deny) deny = "0137"
+                }
+            }
+            if (!script && /\{[[:space:]]*(#.*)?$/) {
+                block = 1
+                managed = header
+            }
+            if ($1 ~ /^(prerotate|postrotate|firstaction|lastaction|preremove)$/) script = 1
+            if ($1 == "endscript") script = 0
+            if (!script && $1 == "}") { block = managed = header = 0 }
+            if (!script && (!block || managed) && $1 == "create" && $2 ~ /^[0-7][0-7][0-7][0-7]?$/) {
+                match($0, /^[[:space:]]*create[[:space:]]+/)
+                replace_mode(RLENGTH + 1, $2, block ? deny : "0137")
+            }
+        }
+        kind == "rsyslog" {
+            if (match($0, /^[[:space:]]*\$FileCreateMode[[:space:]]+[0-7]+/)) {
+                mode = $2
+                replace_mode(RLENGTH - length(mode) + 1, mode, "0137")
+            }
+            if (match(tolower($0), /(^|[[:space:](])filecreatemode[[:space:]]*=[[:space:]]*"?[0-7]+/)) {
+                mode = substr($0, RSTART, RLENGTH)
+                sub(/^.*[^0-7]/, "", mode)
+                replace_mode(RSTART + RLENGTH - length(mode), mode, "0137")
+            }
+        }
+        { print }
+    ' "$file"
+}
+
+# Use the effective tmpfiles config order. Override a vendor file by basename
+# only when it contains a log rule whose mode needs changing.
+log_config_sources() {
+    local file listing
+    if command -v systemd-tmpfiles >/dev/null; then
+        listing="$(systemd-tmpfiles --cat-config)" || return 1
+        while IFS= read -r file; do
+            [[ -f "$file" ]] && printf 'tmpfiles\t%s\n' "$file"
+        done < <(sed -nE 's@^# (/[^ ]+/tmpfiles\.d/[^ ]+\.conf)$@\1@p' <<< "$listing")
     fi
+    for file in /etc/logrotate.conf /etc/logrotate.d/*; do
+        [[ -f "$file" ]] && printf 'logrotate\t%s\n' "$file"
+    done
+    for file in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
+        [[ -f "$file" ]] && printf 'rsyslog\t%s\n' "$file"
+    done
+    return 0
+}
+
+check_log_creation_modes() {
+    local action="$1" sources kind file target rendered rc=0
+    sources="$(log_config_sources)" || return 2
+    rendered="$(mktemp)" || return 2
+    while IFS=$'\t' read -r kind file; do
+        [[ -n "$file" ]] || continue
+        if ! log_creation_config "$kind" "$file" > "$rendered"; then
+            rc=2
+            continue
+        fi
+        cmp -s -- "$file" "$rendered" && continue
+        if [[ "$action" == audit ]]; then
+            printf '%s\n' "$file"
+            [[ "$rc" -eq 0 ]] && rc=1
+            continue
+        fi
+        target="$file"
+        if [[ "$kind" == tmpfiles && "$file" != /etc/tmpfiles.d/* ]]; then
+            mkdir -p /etc/tmpfiles.d || { rc=2; continue; }
+            target="/etc/tmpfiles.d/${file##*/}"
+        fi
+        rewrite_config "$file" "$target" log_creation_config "$kind" || rc=2
+    done <<< "$sources"
+    rm -f -- "$rendered"
+    return "$rc"
+}
+
+rsyslog_main_mode() {
+    # Install a restrictive default before any legacy actions or includes.
+    printf '$FileCreateMode 0640\n'
+    cat -- "$1"
+}
+
+log_access_files() {
+    local action="$1"
+    local -a sessions=( -name 'lastlog*' -o -name 'wtmp*' -o -name 'btmp*' -o -name README )
+    local -a platform=( -name 'cloud-init.log*' -o -name 'localmessages*' -o -name 'waagent.log*' -o -path '/var/log/apt/*' )
+    local -a services=( -name sssd -o -name SSSD -o -name gdm -o -name gdm3 )
+    local -a session_action=(-print) platform_action=(-print) service_action=(-print) default_action=(-print)
+    if [[ "$action" == fix ]]; then
+        session_action=(-exec chmod u-sx,g-sx,o-twx -- '{}' +)
+        platform_action=(-exec chmod u-sx,g-swx,o-twx -- '{}' +)
+        service_action=(-exec chmod u-sx,g-sx,o-trwx -- '{}' +)
+        default_action=(-exec chmod u-sx,g-swx,o-trwx -- '{}' +)
+    fi
+    find /var/log -type f \
+        \( \( "${sessions[@]}" \) -perm /7113 "${session_action[@]}" \
+        -o \( "${platform[@]}" \) -perm /7133 "${platform_action[@]}" \
+        -o \( "${services[@]}" \) -perm /7117 "${service_action[@]}" \
+        -o ! \( "${sessions[@]}" -o "${platform[@]}" -o "${services[@]}" \) -perm /7137 "${default_action[@]}" \)
+}
+
+rsyslog_has_early_log_mode() {
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        { valid = ($0 ~ /^[[:space:]]*\$FileCreateMode[[:space:]]+0?[0246][04]0([[:space:]]|$)/); exit }
+        END { exit !valid }
+    ' /etc/rsyslog.conf
+}
+
+audit_6_2_4_1() {
+    require_root || return $?
+    local drift files rc=0
+    drift="$(check_log_creation_modes audit)" || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+        CHECK_DETAIL="Unable to inspect all log creation configuration files."
+        return 2
+    fi
+    if [[ -f /etc/rsyslog.conf ]] &&
+       ! rsyslog_has_early_log_mode; then
+        drift+=$'\n'"/etc/rsyslog.conf (missing an explicit restrictive default)"
+    fi
+    files="$(log_access_files audit)" || return 2
+    if [[ -n "$drift" ]]; then
+        CHECK_DETAIL="Log creation settings need correction:"$'\n'"$drift"
+    fi
+    if [[ -n "$files" ]]; then
+        CHECK_DETAIL+="${CHECK_DETAIL:+$'\n'}Log files with overly permissive mode:"$'\n'"$files"
+    fi
+    [[ -z "$CHECK_DETAIL" ]]
 }
 fix_6_2_4_1() {
-    find /var/log -type f -perm /0137 -exec chmod u-x,g-wx,o-rwx {} + 2>/dev/null || true
+    check_log_creation_modes fix || return 1
+    if [[ -f /etc/rsyslog.conf ]]; then
+        if ! rsyslog_has_early_log_mode; then
+            rewrite_config /etc/rsyslog.conf /etc/rsyslog.conf rsyslog_main_mode || return 1
+        fi
+        if command -v rsyslogd >/dev/null; then
+            rsyslogd -N1 || return 1
+            systemctl try-restart rsyslog.service || return 1
+        fi
+    fi
+    log_access_files fix
 }
 
 audit_6_3_1_1() { audit_pkg_installed audit && audit_pkg_installed audit-libs; }
