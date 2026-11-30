@@ -39,6 +39,7 @@ LOG_FILE=""
 # The CIS 6.2.2 (journald) and 6.2.3 (rsyslog) subsections are mutually
 # exclusive, so checks for the unused one are reported as N/A.
 LOG_SYSTEM=""
+LOG_SELECTION=""
 
 CNT_TOTAL=0
 CNT_PASS=0
@@ -166,6 +167,15 @@ should_run() {
 # Sets CHECK_DETAIL and returns 0 when the check does not apply.
 logging_check_skipped() {
     local id="$1"
+    case "$id" in
+        6.2.2.*|6.2.3.*)
+            [[ -n "$LOG_SYSTEM" ]] || record_active_logging_system
+            if [[ -z "$LOG_SYSTEM" ]]; then
+                CHECK_DETAIL="Select a primary logging service in control 6.2.1.4 before applying this subsection."
+                return 0
+            fi
+            ;;
+    esac
     [[ -n "$LOG_SYSTEM" ]] || return 1
     case "$LOG_SYSTEM:$id" in
         journald:6.2.3.*)
@@ -2352,7 +2362,10 @@ run_section_6() {
     run_check "6.2.1.1"   "L1S,L1W" "AUTO"   "Ensure journald service is active" "audit_svc_active systemd-journald.service" "fix_svc_enable systemd-journald.service" "enabling and starting systemd-journald.service"
     run_check "6.2.1.2"   "L1S,L1W" "MANUAL" "Ensure journald log file access is configured" "manual_only" "manual_only" "Review journald tmpfiles.d permissions (/usr/lib/tmpfiles.d/systemd.conf)"
     run_check "6.2.1.3"   "L1S,L1W" "MANUAL" "Ensure journald log file rotation is configured" "audit_6_2_1_3" "fix_6_2_1_3" "configuring SystemMaxUse and MaxFileSec in /etc/systemd/journald.conf.d/60-cis.conf" 1
-    run_check "6.2.1.4"   "L1S,L1W" "CHOICE" "Ensure only one logging system is in use" "audit_6_2_1_4" "fix_6_2_1_4" "choosing between journald-only or rsyslog" 1
+    if should_run "6.2.1.4" "L1S,L1W"; then
+        select_logging_system
+    fi
+    run_check "6.2.1.4"   "L1S,L1W" "AUTO" "Ensure only one logging system is in use" "audit_6_2_1_4" "manual_only" "selecting the primary logging service"
     run_check "6.2.2.1.1" "L1S,L1W" "AUTO"   "Ensure systemd-journal-remote is installed" "audit_pkg_installed systemd-journal-remote" "fix_pkg_installed systemd-journal-remote" "installing systemd-journal-remote"
     run_check "6.2.2.1.2" "L1S,L1W" "MANUAL" "Ensure systemd-journal-upload authentication is configured" "audit_6_2_2_1_2" "fix_6_2_2_1_2" "configuring URL and certificates in /etc/systemd/journal-upload.conf" 1
     run_check "6.2.2.1.3" "L1S,L1W" "AUTO"   "Ensure systemd-journal-upload is enabled and active" "audit_svc_enabled_active systemd-journal-upload.service" "fix_svc_enable systemd-journal-upload.service" "enabling systemd-journal-upload.service"
@@ -2368,7 +2381,7 @@ run_section_6() {
     run_check "6.2.3.6"   "L1S,L1W" "MANUAL" "Ensure rsyslog is configured to send logs to a remote log host" "audit_6_2_3_6" "fix_6_2_3_6" "configuring remote rsyslog forwarding target" 1
     run_check "6.2.3.7"   "L1S,L1W" "AUTO"   "Ensure rsyslog is not configured to receive logs from a remote client" "audit_6_2_3_7" "fix_6_2_3_7" "disabling imtcp remote log reception in rsyslog"
     run_check "6.2.3.8"   "L1S,L1W" "MANUAL" "Ensure rsyslog logrotate is configured" "manual_only" "manual_only" "Review /etc/logrotate.d/rsyslog against site retention policy"
-    run_check "6.2.4.1"   "L1S,L1W" "AUTO"   "Ensure access to all logfiles has been configured" "audit_6_2_4_1" "fix_6_2_4_1" "removing other/group-write permissions on /var/log files"
+    run_check "6.2.4.1"   "L1S,L1W" "AUTO"   "Ensure access to all logfiles has been configured" "audit_6_2_4_1" "fix_6_2_4_1" "correcting log modes and their creation settings in tmpfiles, logrotate, and rsyslog"
 
     # 6.3 System Auditing (auditd)
     run_check "6.3.1.1" "L2S,L2W" "AUTO" "Ensure auditd packages are installed" "audit_6_3_1_1" "fix_6_3_1_1" "installing audit and audit-libs"
@@ -2515,60 +2528,64 @@ fix_6_2_1_3() {
     fix_journald "SystemMaxUse" "$mu"
     fix_journald "MaxFileSec" "$ms"
 }
-# Remember the logging system already in use when the system complies
-# (exactly one service active). An explicit choice in fix_6_2_1_4 wins.
+# journald stays active as a system service when rsyslog handles log management.
 record_active_logging_system() {
-    [[ -n "$LOG_SYSTEM" ]] && return 0
-    local j=0 r=0
-    systemctl is-active systemd-journald.service >/dev/null 2>&1 && j=1
-    systemctl is-active rsyslog.service >/dev/null 2>&1 && r=1
-    [[ "$j" -eq 1 && "$r" -eq 0 ]] && LOG_SYSTEM="journald"
-    [[ "$j" -eq 0 && "$r" -eq 1 ]] && LOG_SYSTEM="rsyslog"
-    return 0
+    LOG_SYSTEM=""
+    if systemctl is-active --quiet rsyslog.service 2>/dev/null; then
+        LOG_SYSTEM="rsyslog"
+    elif systemctl is-active --quiet systemd-journald.service 2>/dev/null; then
+        LOG_SYSTEM="journald"
+    fi
 }
 audit_6_2_1_4() {
-    local j_act=0 r_act=0
-    systemctl is-active systemd-journald.service >/dev/null 2>&1 && j_act=1
-    systemctl is-active rsyslog.service >/dev/null 2>&1 && r_act=1
-    if [[ "$j_act" -eq 1 && "$r_act" -eq 1 ]]; then
-        CHECK_DETAIL="Both systemd-journald and rsyslog are active (CIS recommends one primary logging system)."; return 3
-    elif [[ "$j_act" -eq 0 && "$r_act" -eq 0 ]]; then
-        CHECK_DETAIL="Neither systemd-journald nor rsyslog is active."; return 3
-    fi
     record_active_logging_system
-    return 0
+    local active="$LOG_SYSTEM"
+    LOG_SYSTEM="${LOG_SELECTION:-$active}"
+    if [[ -z "$active" ]]; then
+        CHECK_DETAIL="Neither rsyslog nor journald is active."
+        return 1
+    fi
+    if [[ -n "$LOG_SELECTION" && "$active" != "$LOG_SELECTION" ]]; then
+        CHECK_DETAIL="Selected $LOG_SELECTION; the active primary logging service is $active."
+        return 1
+    fi
 }
-fix_6_2_1_4() {
+select_logging_system() {
     local choice=""
-    echo ""
-    echo "  Current logging status:"
-    echo -e "  $CHECK_DETAIL" | sed 's/^/  /'
-    echo ""
-    echo "  Which primary logging system should be used?"
-    echo "    1) journald  (disable rsyslog, keep systemd-journald)"
-    echo "    2) rsyslog   (enable rsyslog)"
-    echo "    3) Leave as-is (acknowledge current state)"
-    ask_input "Enter choice" "3" choice
-
+    record_active_logging_system
+    printf '\n  Primary logging (detected: %s)\n    1) journald\n    2) rsyslog\n    3) Skip and use detection\n  Choice [3]: ' "${LOG_SYSTEM:-none}" >&2
+    read -r choice || choice=3
     case "$choice" in
-        1)
-            LOG_SYSTEM="journald"
-            systemctl disable --now rsyslog.service 2>/dev/null || true
-            fix_svc_enable systemd-journald.service
+        1|journald) LOG_SELECTION=journald ;;
+        2|rsyslog) LOG_SELECTION=rsyslog ;;
+        3|skip|"") LOG_SELECTION=""; return 0 ;;
+        *) printf 'Invalid choice. Using automatic detection.\n' >&2; LOG_SELECTION=""; return 0 ;;
+    esac
+    LOG_SYSTEM="$LOG_SELECTION"
+    log_msg "[CHOICE] 6.2.1.4 - selected $LOG_SELECTION"
+    if [[ "$AUDIT_ONLY" -eq 1 || "$SKIP_ALL" -eq 1 ]]; then
+        return 0
+    fi
+    case "$LOG_SELECTION" in
+        journald)
+            if systemctl start systemd-journald.service &&
+               { ! rpm -q rsyslog >/dev/null 2>&1 || systemctl disable --now rsyslog.service; }; then
+                return 0
+            fi
             ;;
-        2)
-            LOG_SYSTEM="rsyslog"
-            fix_svc_enable rsyslog.service
-            ;;
-        3|"")
-            echo "  Acknowledged — leaving the logging configuration as-is."
-            record_active_logging_system
-            ;;
-        *)
-            echo "  Invalid choice — leaving the logging configuration as-is."
+        rsyslog)
+            if { rpm -q rsyslog >/dev/null 2>&1 || fix_pkg_installed rsyslog; } &&
+               fix_svc_enable rsyslog.service; then
+                return 0
+            fi
             ;;
     esac
+    printf 'Unable to switch to %s. Using automatic detection.\n' "$LOG_SELECTION" >&2
+    log_msg "[FIX_ERROR] 6.2.1.4 - unable to switch to $LOG_SELECTION"
+    LOG_SELECTION=""
+    record_active_logging_system
 }
+
 audit_6_2_2_1_2() {
     grep -Pqs '^\h*URL\h*=\h*\S+' /etc/systemd/journal-upload.conf 2>/dev/null || { CHECK_DETAIL="URL not set in /etc/systemd/journal-upload.conf"; return 1; }
 }
@@ -2627,16 +2644,226 @@ fix_6_2_3_7() {
     grep -rl 'imtcp' /etc/rsyslog.conf /etc/rsyslog.d/*.conf 2>/dev/null | xargs -r sed -ri '/imtcp/s/^/# /'
     systemctl restart rsyslog 2>/dev/null || true
 }
-audit_6_2_4_1() {
-    local bad
-    bad="$(find /var/log -type f -perm /0137 2>/dev/null)"
-    if [[ -n "$bad" ]]; then
-        CHECK_DETAIL="Log files with overly permissive mode under /var/log:"$'\n'"$bad"
-        return 1
+# Rewrite a config atomically while preserving the original's ownership,
+# mode, and SELinux context. Keep the source file for unchanged content.
+rewrite_config() (
+    local source="$1" target="$2" tmp
+    shift 2
+    if [[ -L "$target" ]]; then
+        target="$(realpath -e -- "$target")" || return 1
     fi
+    tmp="$(mktemp -- "${target}.XXXXXX")" || return 1
+    trap 'rm -f -- "$tmp"' EXIT
+    "$@" "$source" > "$tmp" || return 1
+    if [[ "$source" == "$target" ]] && cmp -s -- "$source" "$tmp"; then
+        return 0
+    fi
+    if [[ -f "$target" ]]; then
+        cp --attributes-only --preserve=all -- "$target" "$tmp" || return 1
+    elif [[ -f "$source" ]]; then
+        chmod --reference="$source" "$tmp" || return 1
+    fi
+    mv -fT -- "$tmp" "$target" || return 1
+    if command -v restorecon >/dev/null 2>&1; then
+        restorecon "$target" || return 1
+    fi
+)
+
+# Apply the CIS masks to numeric modes while retaining any stricter bits.
+log_creation_config() {
+    local kind="$1" file="$2"
+    awk -v kind="$kind" '
+        function mask(path, base) {
+            base = path
+            sub(/^.*\//, "", base)
+            if (base ~ /^(lastlog|[bw]tmp)([.*-].*)?$/ || base == "README") return "0113"
+            if (base ~ /^(cloud-init\.log|localmessages|waagent\.log)/ || path ~ /^\/var\/log\/apt\//) return "0133"
+            if (base ~ /^(sssd|SSSD|gdm|gdm3)$/) return "0117"
+            return "0137"
+        }
+        function restrict(mode, deny, result, i, value, bit, blocked) {
+            while (length(mode) < 4) mode = "0" mode
+            result = ""
+            for (i = 1; i <= 4; i++) {
+                value = substr(mode, i, 1) + 0
+                blocked = substr(deny, i, 1) + 0
+                for (bit = 1; bit <= 4; bit *= 2)
+                    if (int(value / bit) % 2 && int(blocked / bit) % 2) value -= bit
+                result = result value
+            }
+            return result
+        }
+        function replace_mode(index_in_line, old_mode, deny, new_mode) {
+            new_mode = restrict(old_mode, deny)
+            if (old_mode + 0 != new_mode + 0)
+                $0 = substr($0, 1, index_in_line - 1) new_mode substr($0, index_in_line + length(old_mode))
+        }
+        /^[[:space:]]*(#|$)/ { print; next }
+        kind == "tmpfiles" {
+            path = $2
+            if (path ~ /^\/var\/log\// && $1 ~ /^[fF][!+~^=:-]*$/ && ($3 == "-" || NF == 2)) {
+                if (restrict("0644", mask(path)) != "0644") {
+                    if (NF == 2) $0 = $0 " 0640"
+                    else sub(/[[:space:]]+-([[:space:]]|$)/, " 0640 ", $0)
+                }
+            }
+            if (path ~ /^\/var\/log\// && $3 ~ /^~?[0-7][0-7][0-7][0-7]?$/ &&
+                ($1 ~ /^[fFw][!+~^=:-]*$/ ||
+                 ($1 ~ /^z[!+~^=:-]*$/ && path ~ /(\.log([.*~-].*)?|\.(journal|journal~)|\/([bw]tmp|lastlog|secure|messages|maillog|cron|spooler|boot|syslog))$/))) {
+                match($0, /^[[:space:]]*[^[:space:]]+[[:space:]]+[^[:space:]]+[[:space:]]+~?/)
+                mode = $3
+                sub(/^~/, "", mode)
+                replace_mode(RLENGTH + 1, mode, mask(path))
+            }
+        }
+        kind == "logrotate" {
+            if (!script && !block && $1 ~ /^"?\/var\/log\//) {
+                header = 1
+                deny = mask($1)
+                for (i = 2; i <= NF && $i != "{" && $i !~ /^#/; i++) {
+                    if ($i !~ /^"?\/var\/log\//) header = 0
+                    if (mask($i) != deny) deny = "0137"
+                }
+            }
+            if (!script && /\{[[:space:]]*(#.*)?$/) {
+                block = 1
+                managed = header
+            }
+            if ($1 ~ /^(prerotate|postrotate|firstaction|lastaction|preremove)$/) script = 1
+            if ($1 == "endscript") script = 0
+            if (!script && $1 == "}") { block = managed = header = 0 }
+            if (!script && (!block || managed) && $1 == "create" && $2 ~ /^[0-7][0-7][0-7][0-7]?$/) {
+                match($0, /^[[:space:]]*create[[:space:]]+/)
+                replace_mode(RLENGTH + 1, $2, block ? deny : "0137")
+            }
+        }
+        kind == "rsyslog" {
+            if (match($0, /^[[:space:]]*\$FileCreateMode[[:space:]]+[0-7]+/)) {
+                mode = $2
+                replace_mode(RLENGTH - length(mode) + 1, mode, "0137")
+            }
+            if (match(tolower($0), /(^|[[:space:](])filecreatemode[[:space:]]*=[[:space:]]*"?[0-7]+/)) {
+                mode = substr($0, RSTART, RLENGTH)
+                sub(/^.*[^0-7]/, "", mode)
+                replace_mode(RSTART + RLENGTH - length(mode), mode, "0137")
+            }
+        }
+        { print }
+    ' "$file"
+}
+
+# Use the effective tmpfiles config order. Override a vendor file by basename
+# only when it contains a log rule whose mode needs changing.
+log_config_sources() {
+    local file listing
+    if command -v systemd-tmpfiles >/dev/null; then
+        listing="$(systemd-tmpfiles --cat-config)" || return 1
+        while IFS= read -r file; do
+            [[ -f "$file" ]] && printf 'tmpfiles\t%s\n' "$file"
+        done < <(sed -nE 's@^# (/[^ ]+/tmpfiles\.d/[^ ]+\.conf)$@\1@p' <<< "$listing")
+    fi
+    for file in /etc/logrotate.conf /etc/logrotate.d/*; do
+        [[ -f "$file" ]] && printf 'logrotate\t%s\n' "$file"
+    done
+    for file in /etc/rsyslog.conf /etc/rsyslog.d/*.conf; do
+        [[ -f "$file" ]] && printf 'rsyslog\t%s\n' "$file"
+    done
+    return 0
+}
+
+check_log_creation_modes() {
+    local action="$1" sources kind file target rendered rc=0
+    sources="$(log_config_sources)" || return 2
+    rendered="$(mktemp)" || return 2
+    while IFS=$'\t' read -r kind file; do
+        [[ -n "$file" ]] || continue
+        if ! log_creation_config "$kind" "$file" > "$rendered"; then
+            rc=2
+            continue
+        fi
+        cmp -s -- "$file" "$rendered" && continue
+        if [[ "$action" == audit ]]; then
+            printf '%s\n' "$file"
+            [[ "$rc" -eq 0 ]] && rc=1
+            continue
+        fi
+        target="$file"
+        if [[ "$kind" == tmpfiles && "$file" != /etc/tmpfiles.d/* ]]; then
+            mkdir -p /etc/tmpfiles.d || { rc=2; continue; }
+            target="/etc/tmpfiles.d/${file##*/}"
+        fi
+        rewrite_config "$file" "$target" log_creation_config "$kind" || rc=2
+    done <<< "$sources"
+    rm -f -- "$rendered"
+    return "$rc"
+}
+
+rsyslog_main_mode() {
+    # Install a restrictive default before any legacy actions or includes.
+    printf '$FileCreateMode 0640\n'
+    cat -- "$1"
+}
+
+log_access_files() {
+    local action="$1"
+    local -a sessions=( -name 'lastlog*' -o -name 'wtmp*' -o -name 'btmp*' -o -name README )
+    local -a platform=( -name 'cloud-init.log*' -o -name 'localmessages*' -o -name 'waagent.log*' -o -path '/var/log/apt/*' )
+    local -a services=( -name sssd -o -name SSSD -o -name gdm -o -name gdm3 )
+    local -a session_action=(-print) platform_action=(-print) service_action=(-print) default_action=(-print)
+    if [[ "$action" == fix ]]; then
+        session_action=(-exec chmod u-sx,g-sx,o-twx -- '{}' +)
+        platform_action=(-exec chmod u-sx,g-swx,o-twx -- '{}' +)
+        service_action=(-exec chmod u-sx,g-sx,o-trwx -- '{}' +)
+        default_action=(-exec chmod u-sx,g-swx,o-trwx -- '{}' +)
+    fi
+    find /var/log -type f \
+        \( \( "${sessions[@]}" \) -perm /7113 "${session_action[@]}" \
+        -o \( "${platform[@]}" \) -perm /7133 "${platform_action[@]}" \
+        -o \( "${services[@]}" \) -perm /7117 "${service_action[@]}" \
+        -o ! \( "${sessions[@]}" -o "${platform[@]}" -o "${services[@]}" \) -perm /7137 "${default_action[@]}" \)
+}
+
+rsyslog_has_early_log_mode() {
+    awk '
+        /^[[:space:]]*(#|$)/ { next }
+        { valid = ($0 ~ /^[[:space:]]*\$FileCreateMode[[:space:]]+0?[0246][04]0([[:space:]]|$)/); exit }
+        END { exit !valid }
+    ' /etc/rsyslog.conf
+}
+
+audit_6_2_4_1() {
+    require_root || return $?
+    local drift files rc=0
+    drift="$(check_log_creation_modes audit)" || rc=$?
+    if [[ "$rc" -eq 2 ]]; then
+        CHECK_DETAIL="Unable to inspect all log creation configuration files."
+        return 2
+    fi
+    if [[ -f /etc/rsyslog.conf ]] &&
+       ! rsyslog_has_early_log_mode; then
+        drift+=$'\n'"/etc/rsyslog.conf (missing an explicit restrictive default)"
+    fi
+    files="$(log_access_files audit)" || return 2
+    if [[ -n "$drift" ]]; then
+        CHECK_DETAIL="Log creation settings need correction:"$'\n'"$drift"
+    fi
+    if [[ -n "$files" ]]; then
+        CHECK_DETAIL+="${CHECK_DETAIL:+$'\n'}Log files with overly permissive mode:"$'\n'"$files"
+    fi
+    [[ -z "$CHECK_DETAIL" ]]
 }
 fix_6_2_4_1() {
-    find /var/log -type f -perm /0137 -exec chmod u-x,g-wx,o-rwx {} + 2>/dev/null || true
+    check_log_creation_modes fix || return 1
+    if [[ -f /etc/rsyslog.conf ]]; then
+        if ! rsyslog_has_early_log_mode; then
+            rewrite_config /etc/rsyslog.conf /etc/rsyslog.conf rsyslog_main_mode || return 1
+        fi
+        if command -v rsyslogd >/dev/null; then
+            rsyslogd -N1 || return 1
+            systemctl try-restart rsyslog.service || return 1
+        fi
+    fi
+    log_access_files fix
 }
 
 audit_6_3_1_1() { audit_pkg_installed audit && audit_pkg_installed audit-libs; }
