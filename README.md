@@ -88,4 +88,4 @@ Include the distribution and version, the script and options used, the CIS recom
 
 ## License
 
-A license has yet to be specified for this repository.
+This repository is licensed under the GNU General Public License v3.0 (GPL-3.0). See <https://www.gnu.org/licenses/gpl-3.0.html> for details.
