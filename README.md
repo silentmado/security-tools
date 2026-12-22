@@ -1,12 +1,13 @@
-# CIS Benchmark audit and remediation for Linux 10
+# CIS Benchmark audit and remediation for Enterprise Linux
 
-Bash scripts for auditing Oracle Linux 10 (OL 10) and Red Hat Enterprise Linux 10 (RHEL 10) against their Center for Internet Security (CIS) Benchmarks. Run an audit to see which settings need attention, then use interactive remediation to apply supported fixes.
+Bash scripts for auditing Oracle Linux 10 (OL 10) and Red Hat Enterprise Linux 9 and 10 (RHEL 9 and 10) against their Center for Internet Security (CIS) Benchmarks. Run an audit to see which settings need attention, then use interactive remediation to apply supported fixes.
 
 ## Choose a script
 
 | Target operating system | CIS Benchmark version | Script |
 | --- | --- | --- |
 | Oracle Linux 10 | v1.0.0 | [`cis_ol10_audit_remediate.sh`](cis_ol10_audit_remediate.sh) |
+| Red Hat Enterprise Linux 9 | v3.0.1 | [`cis_rhel9_audit_remediate.sh`](cis_rhel9_audit_remediate.sh) |
 | Red Hat Enterprise Linux 10 | v1.0.1 | [`cis_rhel10_audit_remediate.sh`](cis_rhel10_audit_remediate.sh) |
 
 ## Quick start
@@ -23,6 +24,9 @@ Run the command for your distribution. `--audit-only` skips remediation and stil
 ```bash
 # Oracle Linux 10
 sudo bash ./cis_ol10_audit_remediate.sh --audit-only
+
+# Red Hat Enterprise Linux 9
+sudo bash ./cis_rhel9_audit_remediate.sh --audit-only
 
 # Red Hat Enterprise Linux 10
 sudo bash ./cis_rhel10_audit_remediate.sh --audit-only
@@ -49,6 +53,9 @@ Run the command for your distribution with no options to audit the default Serve
 ```bash
 # Oracle Linux 10
 sudo bash ./cis_ol10_audit_remediate.sh
+
+# Red Hat Enterprise Linux 9
+sudo bash ./cis_rhel9_audit_remediate.sh
 
 # Red Hat Enterprise Linux 10
 sudo bash ./cis_rhel10_audit_remediate.sh
@@ -80,7 +87,7 @@ Keep a separate administrative session open when changing SSH settings. After ap
 
 The scripts print individual results and a summary. Review failures, manual checks, and policy choices against your organization's baseline. Some recommendations require administrator judgment or site-specific configuration. Use the summary and log to assess findings since a successful script exit can still include failed checks.
 
-The default log is a timestamped `cis_ol10_audit_*.log` or `cis_rhel10_audit_*.log` in `/var/log` when writable, or in the current directory otherwise.
+The default log is a timestamped `cis_ol10_audit_*.log`, `cis_rhel9_audit_*.log`, or `cis_rhel10_audit_*.log` in `/var/log` when writable, or in the current directory otherwise.
 
 ## Report an issue
 
